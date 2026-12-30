@@ -306,11 +306,15 @@ export async function fetchTweetMedia(tweetRef) {
 /**
  * Downloads media bytes into a Buffer with size and timeout guards.
  * @param {string} mediaUrl
+ * @param {{ headers?: Record<string, string> }} options
  * @returns {Promise<{ buffer: Buffer, contentType: string }>}
  */
-export async function downloadMediaBuffer(mediaUrl) {
+export async function downloadMediaBuffer(mediaUrl, options = {}) {
   const res = await fetch(mediaUrl, {
-    headers: { 'User-Agent': REQUEST_HEADERS['User-Agent'] },
+    headers: {
+      'User-Agent': REQUEST_HEADERS['User-Agent'],
+      ...(options.headers || {}),
+    },
     signal: AbortSignal.timeout(30000),
   });
 

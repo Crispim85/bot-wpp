@@ -38,4 +38,5 @@ export const config = {
     .filter(Boolean),
   authDir: (process.env.AUTH_DIR || './auth_info').trim(),
   logLevel: (process.env.LOG_LEVEL || 'warn').trim(),
+  instagramCookie: (process.env.INSTAGRAM_COOKIE || '').trim(),
 };

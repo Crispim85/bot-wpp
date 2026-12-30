@@ -8,11 +8,18 @@ import makeWASocket, {
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
 import { config } from './config.js';
+import { fetchInstagramMedia, parseInstagramUrls } from './instagramExtractor.js';
 import { mediaToSticker } from './stickerConverter.js';
 import { downloadMediaBuffer, extractTweetRefs, fetchTweetMedia } from './xExtractor.js';
 
 const MAX_REFS_PER_MESSAGE = 2;
-const MAX_MEDIA_PER_TWEET = 4;
+const MAX_MEDIA_PER_POST = 4;
+
+const INSTAGRAM_DOWNLOAD_HEADERS = {
+  'User-Agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
+  Referer: 'https://www.instagram.com/',
+};
 
 /**
  * Unwraps nested Baileys message wrappers (ephemeral, viewOnce, edited, etc.).
@@ -164,8 +171,8 @@ export function resolveStickerTrigger(text, requireCommand = true) {
 
 function getHelpText(requireCommand = config.requireCommand) {
   const intro = requireCommand
-    ? 'Envie `!fig` (ou `!figurinha` / `!sticker`) junto com uma *foto, vídeo, GIF* ou um link do X/Twitter (`x.com`, `twitter.com`, `fxtwitter.com`, `vxtwitter.com` ou `t.co`) para gerar a figurinha!'
-    : 'Envie uma *foto, vídeo, GIF* ou qualquer link de post do X/Twitter (`x.com`, `twitter.com`, `fxtwitter.com`, `vxtwitter.com` ou `t.co`) para gerar a figurinha!';
+    ? 'Envie `!fig` (ou `!figurinha` / `!sticker`) junto com uma *foto, vídeo, GIF* ou um link do *X (Twitter)* / *Instagram* (posts e Reels públicos) para gerar a figurinha!'
+    : 'Envie uma *foto, vídeo, GIF* ou qualquer link público do *X (Twitter)* / *Instagram* (posts e Reels) para gerar a figurinha!';
 
   const examples = requireCommand
     ? [
@@ -173,12 +180,14 @@ function getHelpText(requireCommand = config.requireCommand) {
         '• Envie uma foto/vídeo/GIF com legenda `!fig`',
         '• Responda a uma foto/vídeo/GIF ou link com `!fig`',
         '• `!fig https://x.com/usuario/status/123456`',
+        '• `!fig https://www.instagram.com/reel/ABC123/`',
         '• `!fig #crop https://x.com/usuario/status/123456`',
       ]
     : [
         '*Exemplos:*',
         '• Envie uma foto, vídeo ou GIF diretamente',
         '• `https://x.com/usuario/status/123456`',
+        '• `https://www.instagram.com/reel/ABC123/`',
         '• `#crop https://x.com/usuario/status/123456`',
       ];
 
@@ -193,7 +202,7 @@ function getHelpText(requireCommand = config.requireCommand) {
     '• Adicione `#crop` ou `#cortar` para preencher o quadrado 512×512 cortando as bordas.',
     '• Adicione `#esticar` ou `#fill` para esticar a mídia até preencher 512×512 sem cortar.',
     '• Adicione `#full` para manter inteiro com fundo transparente.',
-    '• Para escolher apenas uma mídia de um post do X com várias fotos, envie o link específico (ex: `.../status/123/photo/2`).',
+    '• Para escolher apenas uma mídia de um post com várias fotos, envie o link específico (ex: `.../status/123/photo/2` no X ou `.../p/ABC/?img_index=2` no Instagram).',
     '• Também funciona respondendo a uma mídia ou mensagem com link usando `!fig` (ou `!figurinha`).',
     '• `!jid` — mostra o JID da conversa/grupo atual (para usar no `ALLOWED_JIDS`).',
     '• `!ping` — verifica se o bot está online.',
@@ -396,8 +405,8 @@ async function handleIncomingMessage(sock, msg, { trackSent, markProcessed, sent
 
   if (lower === '!ping') {
     const pingText = config.requireCommand
-      ? 'Online! Envie `!fig` junto com uma foto, vídeo, GIF ou link do X (Twitter).'
-      : 'Online! Envie uma foto, vídeo, GIF ou link do X (Twitter).';
+      ? 'Online! Envie `!fig` junto com uma foto, vídeo, GIF ou link do X / Instagram.'
+      : 'Online! Envie uma foto, vídeo, GIF ou link do X / Instagram.';
     const sent = await sock.sendMessage(jid, { text: pingText }, { quoted: msg });
     trackSent(sent);
     return;
@@ -411,15 +420,18 @@ async function handleIncomingMessage(sock, msg, { trackSent, markProcessed, sent
     ? extractWhatsAppMedia(contextInfo.quotedMessage)
     : null;
 
-  let refs = text ? await extractTweetRefs(text) : [];
-  if (refs.length === 0 && allowQuotedFallback && !quotedMedia && quotedText) {
-    refs = await extractTweetRefs(quotedText);
+  let xRefs = text ? await extractTweetRefs(text) : [];
+  let igRefs = text ? parseInstagramUrls(text) : [];
+
+  if (xRefs.length === 0 && igRefs.length === 0 && allowQuotedFallback && !quotedMedia && quotedText) {
+    xRefs = await extractTweetRefs(quotedText);
+    igRefs = parseInstagramUrls(quotedText);
   }
 
   let waMediaSource = null;
   if (directMedia) {
     waMediaSource = { media: directMedia, targetMsg: msg };
-  } else if (refs.length === 0 && quotedMedia) {
+  } else if (xRefs.length === 0 && igRefs.length === 0 && quotedMedia) {
     waMediaSource = {
       media: quotedMedia,
       targetMsg: {
@@ -433,7 +445,7 @@ async function handleIncomingMessage(sock, msg, { trackSent, markProcessed, sent
     };
   }
 
-  if (!waMediaSource && refs.length === 0) return;
+  if (!waMediaSource && xRefs.length === 0 && igRefs.length === 0) return;
 
   const fitMode = resolveFitMode(text, config.fitMode);
   const requesterName = resolveRequesterName(msg, sock.user?.name);
@@ -448,9 +460,29 @@ async function handleIncomingMessage(sock, msg, { trackSent, markProcessed, sent
     }
   };
 
+  let sentCount = 0;
+  const sendStickerFromBuffer = async (item, buffer, contentType) => {
+    const sticker = await mediaToSticker(item, buffer, contentType, {
+      fitMode,
+      maxSeconds: config.maxVideoSeconds,
+      packName,
+      author,
+    });
+
+    const sent = await sock.sendMessage(
+      jid,
+      {
+        sticker: sticker.buffer,
+        isAnimated: sticker.isAnimated,
+      },
+      { quoted: msg }
+    );
+    trackSent(sent);
+    sentCount += 1;
+  };
+
   await sendReact('⏳');
 
-  let sentCount = 0;
   try {
     if (waMediaSource) {
       const buffer = await downloadMediaMessage(
@@ -459,53 +491,30 @@ async function handleIncomingMessage(sock, msg, { trackSent, markProcessed, sent
         {},
         { logger, reuploadRequest: sock.updateMediaMessage }
       );
-      const sticker = await mediaToSticker(
+      await sendStickerFromBuffer(
         { type: waMediaSource.media.type },
         buffer,
-        waMediaSource.media.contentType,
-        {
-          fitMode,
-          maxSeconds: config.maxVideoSeconds,
-          packName,
-          author,
-        }
+        waMediaSource.media.contentType
       );
-
-      const sent = await sock.sendMessage(
-        jid,
-        {
-          sticker: sticker.buffer,
-          isAnimated: sticker.isAnimated,
-        },
-        { quoted: msg }
-      );
-      trackSent(sent);
-      sentCount += 1;
     }
 
-    for (const ref of refs.slice(0, MAX_REFS_PER_MESSAGE)) {
-      const tweet = await fetchTweetMedia(ref);
-      const items = tweet.items.slice(0, MAX_MEDIA_PER_TWEET);
+    const linkJobs = [
+      ...xRefs.map((ref) => ({ source: 'x', ref })),
+      ...igRefs.map((ref) => ({ source: 'instagram', ref })),
+    ].slice(0, MAX_REFS_PER_MESSAGE);
+
+    for (const job of linkJobs) {
+      const post =
+        job.source === 'x'
+          ? await fetchTweetMedia(job.ref)
+          : await fetchInstagramMedia(job.ref, { cookie: config.instagramCookie });
+      const items = post.items.slice(0, MAX_MEDIA_PER_POST);
+      const downloadOptions =
+        job.source === 'instagram' ? { headers: INSTAGRAM_DOWNLOAD_HEADERS } : undefined;
 
       for (const item of items) {
-        const { buffer, contentType } = await downloadMediaBuffer(item.url);
-        const sticker = await mediaToSticker(item, buffer, contentType, {
-          fitMode,
-          maxSeconds: config.maxVideoSeconds,
-          packName,
-          author,
-        });
-
-        const sent = await sock.sendMessage(
-          jid,
-          {
-            sticker: sticker.buffer,
-            isAnimated: sticker.isAnimated,
-          },
-          { quoted: msg }
-        );
-        trackSent(sent);
-        sentCount += 1;
+        const { buffer, contentType } = await downloadMediaBuffer(item.url, downloadOptions);
+        await sendStickerFromBuffer(item, buffer, contentType);
       }
     }
 
